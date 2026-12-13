@@ -1,0 +1,94 @@
+name: Build DXR Tier 1.1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    steps:
+      - name: Download project
+        uses: actions/checkout@v4
+
+      - name: Download DXC and Agility SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          function Get-NugetPackage($id, $version, $destination) {
+            $id = $id.ToLowerInvariant()
+            $version = $version.ToLowerInvariant()
+            $url = "https://api.nuget.org/v3-flatcontainer/$id/$version/$id.$version.nupkg"
+            $file = Join-Path $env:RUNNER_TEMP "$id.$version.nupkg"
+
+            Invoke-WebRequest $url -OutFile $file
+            New-Item -ItemType Directory -Force -Path $destination | Out-Null
+            Expand-Archive $file -DestinationPath $destination -Force
+          }
+
+          $dxcDir = Join-Path $env:RUNNER_TEMP 'dxc'
+          $agilityDir = Join-Path $env:RUNNER_TEMP 'agility'
+
+          Get-NugetPackage 'Microsoft.Direct3D.DXC' '1.10.2611.19' $dxcDir
+          Get-NugetPackage 'Microsoft.Direct3D.D3D12' '1.619.5' $agilityDir
+
+          New-Item -ItemType Directory -Force -Path 'C:\DW\DXC\inc' | Out-Null
+
+          $header = Get-ChildItem $dxcDir -Filter dxcapi.h -Recurse | Select-Object -First 1
+          if (!$header) { throw 'dxcapi.h not found' }
+
+          Copy-Item "$($header.DirectoryName)\*" 'C:\DW\DXC\inc' -Recurse -Force
+
+          $compiler = Get-ChildItem $dxcDir -Filter dxcompiler.dll -Recurse |
+            Where-Object { $_.FullName -match '[\\/]x64[\\/]' } |
+            Select-Object -First 1
+
+          $validator = Get-ChildItem $dxcDir -Filter dxil.dll -Recurse |
+            Where-Object { $_.FullName -match '[\\/]x64[\\/]' } |
+            Select-Object -First 1
+
+          if (!$compiler -or !$validator) {
+            throw 'DXC x64 runtime DLLs not found'
+          }
+
+          $sdkRoot = 'C:\DW\microsoft.direct3d.d3d12.1.619.5'
+          New-Item -ItemType Directory -Force -Path $sdkRoot | Out-Null
+          Copy-Item "$agilityDir\*" $sdkRoot -Recurse -Force
+
+          if (!(Test-Path "$sdkRoot\build\native\include\d3d12.h")) {
+            throw 'Agility SDK headers not found'
+          }
+
+          "DXC_COMPILER_DLL=$($compiler.FullName)" >> $env:GITHUB_ENV
+          "DXC_DXIL_DLL=$($validator.FullName)" >> $env:GITHUB_ENV
+
+      - name: Compile DXR proxy
+        shell: cmd
+        run: |
+          call build_proxy.bat
+          if errorlevel 1 exit /b 1
+
+      - name: Prepare package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:GITHUB_WORKSPACE 'output'
+          New-Item -ItemType Directory -Force $out | Out-Null
+
+          Copy-Item '.\d3d12.dll' $out
+          Copy-Item $env:DXC_COMPILER_DLL "$out\dxcompiler.dll"
+          Copy-Item $env:DXC_DXIL_DLL "$out\dxil.dll"
+
+          Get-ChildItem (Join-Path $env:RUNNER_TEMP 'dxc') -File |
+            Where-Object { $_.Name -like 'LICENSE*' } |
+            Copy-Item -Destination $out
+
+      - name: Upload compiled files
+        uses: actions/upload-artifact@v4
+        with:
+          name: DXR-Tier-1.1-GTX16
+          path: output/
